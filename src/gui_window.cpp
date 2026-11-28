@@ -9,11 +9,46 @@
 #include <QStyle>
 #include <QMenu>
 #include <QMessageBox>
+#include <QSocketNotifier>
 #include <cstdio>
 #include <array>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <csignal>
+#include <cstdlib>
+
+static int sig_pipe_fds[2] = {-1, -1};
+
+static void sigusr1_handler(int) {
+    char a = 1;
+    if (sig_pipe_fds[0] >= 0) {
+        write(sig_pipe_fds[0], &a, sizeof(a));
+    }
+}
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), engine_(std::make_unique<RecorderEngine>()) {
+    FILE *pf = fopen(("/tmp/screen-recorder-" + std::to_string(getuid()) + ".pid").c_str(), "w");
+    if (pf) {
+        fprintf(pf, "%d\n", getpid());
+        fclose(pf);
+    }
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sig_pipe_fds) == 0) {
+        struct sigaction sa{};
+        sa.sa_handler = sigusr1_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGUSR1, &sa, nullptr);
+
+        auto *notifier = new QSocketNotifier(sig_pipe_fds[1], QSocketNotifier::Read, this);
+        connect(notifier, &QSocketNotifier::activated, this, [this] {
+            char a;
+            read(sig_pipe_fds[1], &a, sizeof(a));
+            on_record_clicked();
+        });
+    }
+
     setup_ui();
 
     stats_timer_ = new QTimer(this);
@@ -21,8 +56,15 @@ MainWindow::MainWindow(QWidget *parent)
 }
 
 MainWindow::~MainWindow() {
+    unlink(("/tmp/screen-recorder-" + std::to_string(getuid()) + ".pid").c_str());
     if (engine_ && engine_->is_recording()) {
         engine_->stop();
+    }
+    if (sig_pipe_fds[0] >= 0) {
+        ::close(sig_pipe_fds[0]);
+        ::close(sig_pipe_fds[1]);
+        sig_pipe_fds[0] = -1;
+        sig_pipe_fds[1] = -1;
     }
 }
 
@@ -254,6 +296,7 @@ void MainWindow::on_record_clicked() {
             btn_browse_path_->setEnabled(false);
 
             stats_timer_->start(250);
+            system("notify-send -a 'Screen Recorder' -i media-record 'Screen Recorder' '● Запись началась' 2>/dev/null &");
         } else {
             status_label_->setText("Ошибка запуска записи");
             status_label_->setStyleSheet("color: red;");
@@ -269,6 +312,8 @@ void MainWindow::on_record_clicked() {
         if (tray_icon_) {
             tray_icon_->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
         }
+
+        system("notify-send -a 'Screen Recorder' -i media-playback-stop 'Screen Recorder' '■ Запись сохранена' 2>/dev/null &");
 
         radio_fullscreen_->setEnabled(true);
         radio_region_->setEnabled(true);
@@ -315,6 +360,7 @@ void MainWindow::on_tray_activated(QSystemTrayIcon::ActivationReason reason) {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+    unlink(("/tmp/screen-recorder-" + std::to_string(getuid()) + ".pid").c_str());
     if (engine_->is_recording()) {
         auto res = QMessageBox::question(this, "Запись активна",
             "Запись видео еще продолжается. Остановить и выйти?",

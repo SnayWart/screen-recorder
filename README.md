@@ -119,13 +119,21 @@ make uninstall
 
 ## Usage
 
+### Graphical Mode
 1. Launch **Screen Recorder** from your application launcher (`rofi`, `wofi`, `fuzzel`, or desktop menu) or run `screen-recorder` in your terminal.
-2. Select capture mode:
-   * **Весь экран**: Captures your primary Wayland monitor.
-   * **Выбрать область**: Click and drag a rectangle on your screen via `slurp`.
-3. Configure audio (Desktop Audio / Microphone) and Video Quality (CRF 18 recommended for crisp gaming).
-4. Click **Начать запись** (Start Recording).
-5. Stop recording anytime using the GUI button or via the system tray menu. Videos are automatically saved to your `~/Videos` directory.
+2. Select capture mode (fullscreen or area via `slurp`), audio sources, and quality.
+3. Click **Начать запись** / **Остановить запись**.
+
+### Instant Hotkey / CLI Toggle (`--toggle` / `-t`)
+You can bind a key (e.g. `F12`) to toggle recording on and off instantly:
+* **First press:** starts recording immediately in background at 75 FPS, CRF 22 with desktop audio, and shows a desktop notification.
+* **Second press:** cleanly stops recording, flushes the MP4 file to `~/Videos`, and notifies you.
+* If the GUI is already open, `--toggle` seamlessly triggers the GUI's record button.
+
+```bash
+# Toggle recording from terminal or compositor hotkey:
+screen-recorder --toggle
+```
 
 ---
 
