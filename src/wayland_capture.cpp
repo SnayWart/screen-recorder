@@ -2,9 +2,11 @@
 #include "thread_utils.h"
 #include <sys/mman.h>
 #include <unistd.h>
+#include <poll.h>
+#include <cerrno>
 #include <cstring>
 #include <chrono>
-#include <iostream>
+#include <algorithm>
 
 static void cb_frame_buffer(void *data, struct zwlr_screencopy_frame_v1 *,
                             uint32_t format, uint32_t width, uint32_t height, uint32_t stride) {
@@ -74,13 +76,14 @@ WaylandCapture::~WaylandCapture() {
 }
 
 void WaylandCapture::on_registry_global(struct wl_registry *registry, uint32_t name,
-                                       const char *interface, uint32_t) {
+                                       const char *interface, uint32_t version) {
     if (std::strcmp(interface, wl_shm_interface.name) == 0) {
         shm_ = static_cast<struct wl_shm*>(
             wl_registry_bind(registry, name, &wl_shm_interface, 1));
     } else if (std::strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
+        uint32_t bind_ver = std::min<uint32_t>(version, 3);
         screencopy_manager_ = static_cast<struct zwlr_screencopy_manager_v1*>(
-            wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface, 3));
+            wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface, bind_ver));
     } else if (std::strcmp(interface, wl_output_interface.name) == 0 && !output_) {
         output_ = static_cast<struct wl_output*>(
             wl_registry_bind(registry, name, &wl_output_interface, 1));
@@ -126,6 +129,15 @@ bool WaylandCapture::setup_wayland() {
 }
 
 void WaylandCapture::cleanup_wayland() {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        while (!frame_queue_.empty()) {
+            frame_queue_.pop();
+        }
+        free_frames_.clear();
+        free_buffer_indices_.clear();
+    }
+
     for (size_t i = 0; i < kBufferPoolSize; ++i) {
         free_shm_buffer(buffers_[i]);
     }
@@ -188,6 +200,36 @@ void WaylandCapture::free_shm_buffer(ShmBuffer &buf) {
     buf.size = 0;
 }
 
+int WaylandCapture::dispatch_wayland_timeout(int timeout_ms) {
+    if (!display_) {
+        return -1;
+    }
+    while (wl_display_prepare_read(display_) != 0) {
+        if (wl_display_dispatch_pending(display_) < 0) {
+            return -1;
+        }
+    }
+    if (wl_display_flush(display_) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(display_);
+        return -1;
+    }
+    struct pollfd pfd{};
+    pfd.fd = wl_display_get_fd(display_);
+    pfd.events = POLLIN;
+    int ret = poll(&pfd, 1, timeout_ms);
+    if (ret > 0) {
+        if (wl_display_read_events(display_) < 0) {
+            return -1;
+        }
+        return wl_display_dispatch_pending(display_);
+    }
+    wl_display_cancel_read(display_);
+    if (ret < 0 && errno != EINTR) {
+        return -1;
+    }
+    return 0;
+}
+
 bool WaylandCapture::init(CaptureMode mode, RegionRect region, int target_fps) {
     mode_ = mode;
     region_ = region;
@@ -206,15 +248,25 @@ bool WaylandCapture::init(CaptureMode mode, RegionRect region, int target_fps) {
             screencopy_manager_, 1, output_);
     }
 
+    if (!probe_frame) {
+        return false;
+    }
+
     frame_buffer_done_ = false;
     zwlr_screencopy_frame_v1_add_listener(probe_frame, &screencopy_frame_listener, this);
 
-    while (!frame_buffer_done_ && wl_display_dispatch(display_) != -1) {
+    int tries = 0;
+    while (!frame_buffer_done_ && tries < 40) {
+        int r = dispatch_wayland_timeout(50);
+        if (r < 0) {
+            break;
+        }
+        ++tries;
     }
 
     zwlr_screencopy_frame_v1_destroy(probe_frame);
 
-    if (width_ == 0 || height_ == 0 || stride_ == 0) {
+    if (!frame_buffer_done_ || width_ == 0 || height_ == 0 || stride_ == 0) {
         return false;
     }
 
@@ -253,11 +305,6 @@ void WaylandCapture::stop() {
             capture_thread_.join();
         }
     }
-
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    while (!frame_queue_.empty()) {
-        frame_queue_.pop();
-    }
     queue_cv_.notify_all();
 }
 
@@ -276,7 +323,7 @@ void WaylandCapture::release_frame(std::shared_ptr<CapturedFrame> frame) {
 
 void WaylandCapture::capture_loop() {
     set_background_thread_affinity_and_priority();
-    const int64_t frame_interval_us = 1000000 / target_fps_;
+    const auto frame_interval = std::chrono::nanoseconds(1000000000LL / target_fps_);
     auto next_frame_time = std::chrono::steady_clock::now();
 
     while (is_running_) {
@@ -284,10 +331,10 @@ void WaylandCapture::capture_loop() {
         if (next_frame_time > now) {
             std::this_thread::sleep_until(next_frame_time);
         }
-        next_frame_time += std::chrono::microseconds(frame_interval_us);
+        next_frame_time += frame_interval;
         now = std::chrono::steady_clock::now();
-        if (next_frame_time < now) {
-            next_frame_time = now + std::chrono::microseconds(frame_interval_us);
+        if (now - next_frame_time > frame_interval * 2) {
+            next_frame_time = now + frame_interval;
         }
 
         int buf_idx = -1;
@@ -326,17 +373,22 @@ void WaylandCapture::capture_loop() {
 
         zwlr_screencopy_frame_v1_add_listener(frame, &screencopy_frame_listener, this);
 
+        bool display_ok = true;
         while (!frame_buffer_done_ && is_running_) {
-            if (wl_display_dispatch(display_) == -1) {
+            if (dispatch_wayland_timeout(50) < 0) {
+                display_ok = false;
                 break;
             }
         }
 
-        if (!is_running_) {
+        if (!is_running_ || !display_ok || !frame_buffer_done_) {
             zwlr_screencopy_frame_v1_destroy(frame);
             std::lock_guard<std::mutex> lock(queue_mutex_);
             free_buffer_indices_.push_back(buf_idx);
-            break;
+            if (!display_ok) {
+                break;
+            }
+            continue;
         }
 
         ShmBuffer &cur_buf = buffers_[buf_idx];
@@ -345,12 +397,13 @@ void WaylandCapture::capture_loop() {
         wl_display_flush(display_);
 
         while (!frame_ready_ && !frame_failed_ && is_running_) {
-            if (wl_display_dispatch(display_) == -1) {
+            if (dispatch_wayland_timeout(50) < 0) {
+                display_ok = false;
                 break;
             }
         }
 
-        if (frame_ready_ && is_running_) {
+        if (frame_ready_ && is_running_ && display_ok) {
             int64_t ts = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -389,6 +442,9 @@ void WaylandCapture::capture_loop() {
         }
 
         zwlr_screencopy_frame_v1_destroy(frame);
+        if (!display_ok) {
+            break;
+        }
     }
 }
 

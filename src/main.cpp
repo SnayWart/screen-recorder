@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <chrono>
 #include <ctime>
@@ -13,15 +14,13 @@
 #include <string>
 #include "gui_window.h"
 #include "recorder_engine.h"
+#include "pid_utils.h"
+#include "thread_utils.h"
 
 static std::atomic<bool> headless_stop{false};
 
 static void handle_headless_signal(int) {
     headless_stop = true;
-}
-
-static std::string get_pid_file_path() {
-    return "/tmp/screen-recorder-" + std::to_string(getuid()) + ".pid";
 }
 
 static std::string generate_output_filename() {
@@ -36,28 +35,48 @@ static std::string generate_output_filename() {
 }
 
 static int run_toggle() {
-    std::string pid_file = get_pid_file_path();
+    std::string lock_file = get_recorder_lock_file_path();
+    int lock_fd = open(lock_file.c_str(), O_CREAT | O_RDWR, 0600);
+    if (lock_fd >= 0) {
+        flock(lock_fd, LOCK_EX);
+    }
+
+    std::string pid_file = get_recorder_pid_file_path();
     FILE *f = fopen(pid_file.c_str(), "r");
     if (f) {
         pid_t pid = 0;
-        if (fscanf(f, "%d", &pid) == 1 && pid > 0) {
-            fclose(f);
-            if (kill(pid, 0) == 0) {
-                kill(pid, SIGUSR1);
-                return 0;
+        bool valid = (fscanf(f, "%d", &pid) == 1);
+        fclose(f);
+        if (valid && is_recorder_process_alive(pid)) {
+            kill(pid, SIGUSR1);
+            if (lock_fd >= 0) {
+                flock(lock_fd, LOCK_UN);
+                close(lock_fd);
             }
-        } else {
-            fclose(f);
+            return 0;
         }
         unlink(pid_file.c_str());
     }
 
     pid_t child = fork();
     if (child < 0) {
+        if (lock_fd >= 0) {
+            flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         return 1;
     }
     if (child > 0) {
+        write_recorder_pid_file(child);
+        if (lock_fd >= 0) {
+            flock(lock_fd, LOCK_UN);
+            close(lock_fd);
+        }
         return 0;
+    }
+
+    if (lock_fd >= 0) {
+        close(lock_fd);
     }
 
     setsid();
@@ -69,11 +88,8 @@ static int run_toggle() {
         close(devnull);
     }
 
-    FILE *pf = fopen(pid_file.c_str(), "w");
-    if (pf) {
-        fprintf(pf, "%d\n", getpid());
-        fclose(pf);
-    }
+    set_background_thread_affinity_and_priority();
+    write_recorder_pid_file(getpid());
 
     struct sigaction sa{};
     sa.sa_handler = handle_headless_signal;
@@ -94,7 +110,7 @@ static int run_toggle() {
 
     RecorderEngine engine;
     if (!engine.start(cfg)) {
-        unlink(pid_file.c_str());
+        remove_recorder_pid_file_if_owned(getpid());
         system("notify-send -a 'Screen Recorder' -i dialog-error 'Screen Recorder' 'Ошибка запуска записи' 2>/dev/null &");
         return 1;
     }
@@ -106,10 +122,9 @@ static int run_toggle() {
     }
 
     engine.stop();
-    unlink(pid_file.c_str());
+    remove_recorder_pid_file_if_owned(getpid());
 
-    std::string notify_stop = "notify-send -a 'Screen Recorder' -i media-playback-stop 'Screen Recorder' '■ Запись сохранена в Videos' 2>/dev/null &";
-    system(notify_stop.c_str());
+    system("notify-send -a 'Screen Recorder' -i media-playback-stop 'Screen Recorder' '■ Запись сохранена в Videos' 2>/dev/null &");
 
     return 0;
 }

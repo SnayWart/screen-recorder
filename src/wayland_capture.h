@@ -59,6 +59,7 @@ private:
     void cleanup_wayland();
     bool allocate_shm_buffer(ShmBuffer &buf, uint32_t width, uint32_t height, uint32_t stride, uint32_t format);
     void free_shm_buffer(ShmBuffer &buf);
+    int dispatch_wayland_timeout(int timeout_ms);
     void capture_loop();
 
     CaptureMode mode_{CaptureMode::FULL_SCREEN};

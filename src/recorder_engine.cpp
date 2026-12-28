@@ -1,6 +1,5 @@
 #include "recorder_engine.h"
 #include "thread_utils.h"
-#include <sys/resource.h>
 
 RecorderEngine::RecorderEngine() {
 }
@@ -25,21 +24,32 @@ bool RecorderEngine::start(const RecorderConfig &config) {
 
     int actual_w = wayland_cap_->get_width();
     int actual_h = wayland_cap_->get_height();
+    uint32_t wl_format = wayland_cap_->get_format();
 
     bool enable_audio = config_.audio.capture_desktop || config_.audio.capture_mic;
-    if (enable_audio) {
-        audio_cap_ = std::make_unique<AudioCapture>();
-        if (!audio_cap_->init(config_.audio)) {
-            audio_cap_.reset();
-            enable_audio = false;
-        }
-    }
+    bool init_ok = false;
 
-    encoder_ = std::make_unique<MediaEncoder>();
-    if (!encoder_->init(config_.output_path, actual_w, actual_h,
-                        config_.video.fps, config_.video.crf,
-                        config_.video.preset, enable_audio,
-                        config_.audio.sample_rate, config_.audio.channels)) {
+    std::thread init_thread([&]() {
+        set_background_thread_affinity_and_priority();
+
+        if (enable_audio) {
+            audio_cap_ = std::make_unique<AudioCapture>();
+            if (!audio_cap_->init(config_.audio)) {
+                audio_cap_.reset();
+                enable_audio = false;
+            }
+        }
+
+        encoder_ = std::make_unique<MediaEncoder>();
+        init_ok = encoder_->init(config_.output_path, actual_w, actual_h,
+                                 config_.video.fps, config_.video.crf,
+                                 config_.video.preset, enable_audio,
+                                 config_.audio.sample_rate, config_.audio.channels,
+                                 wl_format);
+    });
+    init_thread.join();
+
+    if (!init_ok) {
         encoder_.reset();
         if (audio_cap_) {
             audio_cap_->stop();
@@ -73,14 +83,14 @@ void RecorderEngine::stop() {
         return;
     }
 
-    stop_requested_ = true;
-
     if (wayland_cap_) {
         wayland_cap_->stop();
     }
     if (audio_cap_) {
         audio_cap_->stop();
     }
+
+    stop_requested_ = true;
 
     if (video_worker_.joinable()) {
         video_worker_.join();
@@ -109,18 +119,18 @@ void RecorderEngine::video_encode_worker() {
     std::shared_ptr<CapturedFrame> cf;
     while (!stop_requested_) {
         if (wayland_cap_ && wayland_cap_->pop_frame(cf, 50)) {
-            frames_captured_count_++;
+            frames_captured_count_.fetch_add(1, std::memory_order_relaxed);
             encoder_->encode_video_frame(cf->data, cf->stride,
                                          cf->timestamp_us, cf->y_invert);
-            frames_encoded_count_++;
+            frames_encoded_count_.fetch_add(1, std::memory_order_relaxed);
             wayland_cap_->release_frame(cf);
         }
     }
-    while (wayland_cap_ && wayland_cap_->pop_frame(cf, 10)) {
-        frames_captured_count_++;
+    while (wayland_cap_ && wayland_cap_->pop_frame(cf, 5)) {
+        frames_captured_count_.fetch_add(1, std::memory_order_relaxed);
         encoder_->encode_video_frame(cf->data, cf->stride,
                                      cf->timestamp_us, cf->y_invert);
-        frames_encoded_count_++;
+        frames_encoded_count_.fetch_add(1, std::memory_order_relaxed);
         wayland_cap_->release_frame(cf);
     }
 }
@@ -131,10 +141,12 @@ void RecorderEngine::audio_encode_worker() {
     while (!stop_requested_) {
         if (audio_cap_ && audio_cap_->pop_samples(samples, 50)) {
             encoder_->encode_audio_samples(samples.data(), samples.size());
+            audio_cap_->release_samples(std::move(samples));
         }
     }
-    while (audio_cap_ && audio_cap_->pop_samples(samples, 10)) {
+    while (audio_cap_ && audio_cap_->pop_samples(samples, 5)) {
         encoder_->encode_audio_samples(samples.data(), samples.size());
+        audio_cap_->release_samples(std::move(samples));
     }
 }
 
@@ -146,8 +158,8 @@ RecorderStats RecorderEngine::get_stats() const {
 
     auto now = std::chrono::steady_clock::now();
     stats.elapsed_seconds = std::chrono::duration<double>(now - start_time_).count();
-    stats.frames_captured = frames_captured_count_.load();
-    stats.frames_encoded = frames_encoded_count_.load();
+    stats.frames_captured = frames_captured_count_.load(std::memory_order_relaxed);
+    stats.frames_encoded = frames_encoded_count_.load(std::memory_order_relaxed);
     if (stats.elapsed_seconds > 0.05) {
         stats.current_fps = static_cast<double>(stats.frames_encoded) / stats.elapsed_seconds;
     }

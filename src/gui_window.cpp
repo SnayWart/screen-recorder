@@ -1,4 +1,5 @@
 #include "gui_window.h"
+#include "pid_utils.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGroupBox>
@@ -28,11 +29,7 @@ static void sigusr1_handler(int) {
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), engine_(std::make_unique<RecorderEngine>()) {
-    FILE *pf = fopen(("/tmp/screen-recorder-" + std::to_string(getuid()) + ".pid").c_str(), "w");
-    if (pf) {
-        fprintf(pf, "%d\n", getpid());
-        fclose(pf);
-    }
+    write_recorder_pid_file(getpid());
 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sig_pipe_fds) == 0) {
         struct sigaction sa{};
@@ -56,7 +53,7 @@ MainWindow::MainWindow(QWidget *parent)
 }
 
 MainWindow::~MainWindow() {
-    unlink(("/tmp/screen-recorder-" + std::to_string(getuid()) + ".pid").c_str());
+    remove_recorder_pid_file_if_owned(getpid());
     if (engine_ && engine_->is_recording()) {
         engine_->stop();
     }
@@ -360,18 +357,19 @@ void MainWindow::on_tray_activated(QSystemTrayIcon::ActivationReason reason) {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
-    unlink(("/tmp/screen-recorder-" + std::to_string(getuid()) + ".pid").c_str());
     if (engine_->is_recording()) {
         auto res = QMessageBox::question(this, "Запись активна",
             "Запись видео еще продолжается. Остановить и выйти?",
             QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
         if (res == QMessageBox::Yes) {
             engine_->stop();
+            remove_recorder_pid_file_if_owned(getpid());
             event->accept();
         } else {
             event->ignore();
         }
     } else {
+        remove_recorder_pid_file_if_owned(getpid());
         event->accept();
     }
 }

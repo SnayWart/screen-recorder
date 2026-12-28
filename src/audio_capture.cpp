@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <array>
 #include <algorithm>
+#include <cstring>
 
 AudioCapture::AudioCapture() {}
 
@@ -54,10 +55,21 @@ bool AudioCapture::init(const AudioConfig &cfg) {
         return true;
     }
 
-    pa_sample_spec ss;
+    pa_sample_spec ss{};
     ss.format = PA_SAMPLE_S16LE;
     ss.rate = config_.sample_rate;
     ss.channels = config_.channels;
+
+    const size_t frames_per_read = 1024;
+    const size_t samples_count = frames_per_read * config_.channels;
+    const uint32_t frag_bytes = static_cast<uint32_t>(samples_count * sizeof(int16_t));
+
+    pa_buffer_attr attr{};
+    attr.maxlength = static_cast<uint32_t>(-1);
+    attr.tlength = static_cast<uint32_t>(-1);
+    attr.prebuf = static_cast<uint32_t>(-1);
+    attr.minreq = static_cast<uint32_t>(-1);
+    attr.fragsize = frag_bytes;
 
     int error = 0;
 
@@ -68,7 +80,7 @@ bool AudioCapture::init(const AudioConfig &cfg) {
         }
         const char *dev_ptr = dev.empty() ? nullptr : dev.c_str();
         desktop_stream_ = pa_simple_new(nullptr, "ScreenRecorder", PA_STREAM_RECORD,
-                                        dev_ptr, "DesktopAudio", &ss, nullptr, nullptr, &error);
+                                        dev_ptr, "DesktopAudio", &ss, nullptr, &attr, &error);
         if (!desktop_stream_) {
             return false;
         }
@@ -81,13 +93,25 @@ bool AudioCapture::init(const AudioConfig &cfg) {
         }
         const char *dev_ptr = dev.empty() ? nullptr : dev.c_str();
         mic_stream_ = pa_simple_new(nullptr, "ScreenRecorder", PA_STREAM_RECORD,
-                                    dev_ptr, "Microphone", &ss, nullptr, nullptr, &error);
+                                    dev_ptr, "Microphone", &ss, nullptr, &attr, &error);
         if (!mic_stream_) {
             if (desktop_stream_) {
                 pa_simple_free(desktop_stream_);
                 desktop_stream_ = nullptr;
             }
             return false;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        free_buffers_.clear();
+        while (!queue_.empty()) {
+            queue_.pop();
+        }
+        free_buffers_.reserve(max_queue_size_);
+        for (size_t i = 0; i < 16; ++i) {
+            free_buffers_.emplace_back(samples_count);
         }
     }
 
@@ -119,11 +143,14 @@ void AudioCapture::stop() {
         mic_stream_ = nullptr;
     }
 
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    while (!queue_.empty()) {
-        queue_.pop();
-    }
     queue_cv_.notify_all();
+}
+
+void AudioCapture::release_samples(std::vector<int16_t> &&samples) {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (free_buffers_.size() < max_queue_size_) {
+        free_buffers_.push_back(std::move(samples));
+    }
 }
 
 void AudioCapture::capture_thread_func() {
@@ -134,7 +161,6 @@ void AudioCapture::capture_thread_func() {
 
     std::vector<int16_t> desktop_buf(samples_count);
     std::vector<int16_t> mic_buf(samples_count);
-    std::vector<int16_t> mixed_buf(samples_count);
 
     while (is_running_) {
         int error = 0;
@@ -158,24 +184,37 @@ void AudioCapture::capture_thread_func() {
             continue;
         }
 
+        std::vector<int16_t> out_buf;
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            if (!free_buffers_.empty()) {
+                out_buf = std::move(free_buffers_.back());
+                free_buffers_.pop_back();
+            }
+        }
+        out_buf.resize(samples_count);
+
         if (have_desktop && have_mic) {
             for (size_t i = 0; i < samples_count; ++i) {
                 int32_t mixed = static_cast<int32_t>(desktop_buf[i]) + static_cast<int32_t>(mic_buf[i]);
                 mixed = std::clamp(mixed, -32768, 32767);
-                mixed_buf[i] = static_cast<int16_t>(mixed);
+                out_buf[i] = static_cast<int16_t>(mixed);
             }
         } else if (have_desktop) {
-            std::copy(desktop_buf.begin(), desktop_buf.end(), mixed_buf.begin());
+            std::memcpy(out_buf.data(), desktop_buf.data(), bytes_to_read);
         } else {
-            std::copy(mic_buf.begin(), mic_buf.end(), mixed_buf.begin());
+            std::memcpy(out_buf.data(), mic_buf.data(), bytes_to_read);
         }
 
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (queue_.size() >= max_queue_size_) {
+                if (free_buffers_.size() < max_queue_size_) {
+                    free_buffers_.push_back(std::move(queue_.front()));
+                }
                 queue_.pop();
             }
-            queue_.push(mixed_buf);
+            queue_.push(std::move(out_buf));
         }
         queue_cv_.notify_one();
     }
